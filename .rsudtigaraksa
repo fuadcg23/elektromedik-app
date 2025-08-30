@@ -1,0 +1,266 @@
+import os
+import datetime as dt
+from flask import Flask, render_template, request, redirect, url_for, flash, send_from_directory, abort
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, login_user, login_required, logout_user, current_user, UserMixin
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+ALLOWED_EXT = {"png","jpg","jpeg","gif","webp"}
+
+app = Flask(__name__, static_folder="static", template_folder="templates")
+app.config["SECRET_KEY"] = os.environ.get("APP_SECRET_KEY","ubah-secret-ini")
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + os.path.join(BASE_DIR, "pelaporan.db")
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["UPLOAD_FOLDER"] = UPLOAD_DIR
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+# Make datetime available in all templates
+@app.context_processor
+def inject_datetime():
+    return {"datetime": dt}
+
+# Models
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), default="user")  # admin/user
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow)
+    reports = db.relationship("Report", backref="reporter", lazy=True)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+class Report(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, nullable=False)
+    image_filename = db.Column(db.String(255))
+    status = db.Column(db.String(20), default="Proses")
+    created_at = db.Column(db.DateTime, default=dt.datetime.utcnow, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+# Init db & default admin
+@app.before_request
+def ensure_db():
+    db.create_all()
+    if User.query.filter_by(role="admin").count() == 0:
+        admin = User(username="admin", role="admin")
+        admin.set_password("admin123")
+        db.session.add(admin)
+        db.session.commit()
+
+def admin_required(fn):
+    from functools import wraps
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not current_user.is_authenticated or current_user.role != "admin":
+            abort(403)
+        return fn(*args, **kwargs)
+    return wrapper
+
+@app.route("/")
+def home():
+    return redirect(url_for("dashboard"))
+
+# Login / Logout
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username","").strip()
+        password = request.form.get("password","")
+        user = User.query.filter_by(username=username).first()
+        if user and user.check_password(password):
+            login_user(user)
+            flash("Login berhasil.","success")
+            return redirect(url_for("dashboard"))
+        flash("Username atau password salah.","danger")
+    return render_template("login.html")
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    flash("Anda telah logout.","info")
+    return redirect(url_for("login"))
+
+# Dashboard
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    if current_user.role == "admin":
+        total_reports = Report.query.count()
+        total_users = User.query.count()
+        recent = Report.query.order_by(Report.created_at.desc()).limit(8).all()
+        return render_template("dashboard_admin.html", total_reports=total_reports, total_users=total_users, recent_reports=recent)
+    else:
+        my_reports = Report.query.filter_by(user_id=current_user.id).order_by(Report.created_at.desc()).all()
+        return render_template("dashboard_user.html", my_reports=my_reports)
+
+# Admin - Users
+@app.route("/admin/users")
+@login_required
+@admin_required
+def admin_users():
+    users = User.query.order_by(User.created_at.desc()).all()
+    return render_template("admin_users.html", users=users)
+
+@app.route("/admin/users/add", methods=["POST"])
+@login_required
+@admin_required
+def admin_users_add():
+    username = request.form.get("username","").strip()
+    password = request.form.get("password","").strip()
+    role = request.form.get("role","user")
+    if not username or not password:
+        flash("Username dan password wajib diisi.","warning")
+        return redirect(url_for("admin_users"))
+    if User.query.filter_by(username=username).first():
+        flash("Username sudah digunakan.","danger")
+        return redirect(url_for("admin_users"))
+    u = User(username=username, role=role)
+    u.set_password(password)
+    db.session.add(u)
+    db.session.commit()
+    flash("User berhasil dibuat.","success")
+    return redirect(url_for("admin_users"))
+
+@app.route("/admin/users/delete/<int:user_id>", methods=["POST"])
+@login_required
+@admin_required
+def admin_users_delete(user_id):
+    if current_user.id == user_id:
+        flash("Tidak bisa menghapus akun Anda sendiri.","danger")
+        return redirect(url_for("admin_users"))
+    user = User.query.get_or_404(user_id)
+    if Report.query.filter_by(user_id=user_id).count() > 0:
+        flash("User memiliki laporan. Hapus/arsipkan laporan terlebih dahulu.","warning")
+        return redirect(url_for("admin_users"))
+    db.session.delete(user)
+    db.session.commit()
+    flash("User dihapus.","info")
+    return redirect(url_for("admin_users"))
+
+# Reports
+@app.route("/reports")
+@login_required
+def reports_list():
+    reports = Report.query.order_by(Report.created_at.desc()).all()
+    return render_template("reports_list.html", reports=reports)
+
+@app.route("/reports/new", methods=["GET","POST"])
+@login_required
+def report_new():
+    if request.method == "POST":
+        title = request.form.get("title","").strip()
+        description = request.form.get("description","").strip()
+        if not title or not description:
+            flash("Judul dan deskripsi wajib diisi.","warning")
+            return redirect(url_for("report_new"))
+        image_filename = None
+        file = request.files.get("image")
+        if file and file.filename:
+            ext = file.filename.rsplit(".",1)[-1].lower()
+            if ext in ALLOWED_EXT:
+                safe = secure_filename(file.filename)
+                ts = dt.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+                safe = f"{ts}_{safe}"
+                file.save(os.path.join(app.config["UPLOAD_FOLDER"], safe))
+                image_filename = safe
+            else:
+                flash("Format gambar tidak diperbolehkan.","danger")
+                return redirect(url_for("report_new"))
+        rpt = Report(title=title, description=description, image_filename=image_filename, status="Proses", user_id=current_user.id)
+        db.session.add(rpt)
+        db.session.commit()
+        flash("Laporan berhasil dikirim.","success")
+        return redirect(url_for("reports_list"))
+    return render_template("report_form.html")
+
+@app.route("/reports/<int:report_id>/status", methods=["POST"])
+@login_required
+@admin_required
+def report_update_status(report_id):
+    rpt = Report.query.get_or_404(report_id)
+    new_status = request.form.get("status")
+    if new_status not in ["Proses","Selesai"]:
+        flash("Status tidak valid.","danger")
+        return redirect(url_for("reports_list"))
+    rpt.status = new_status
+    db.session.commit()
+    flash("Status laporan diperbarui.","success")
+    return redirect(url_for("reports_list"))
+
+@app.route("/reports/<int:report_id>/delete", methods=["POST"])
+@login_required
+@admin_required
+def report_delete(report_id):
+    rpt = Report.query.get_or_404(report_id)
+    if rpt.image_filename:
+        try:
+            os.remove(os.path.join(app.config["UPLOAD_FOLDER"], rpt.image_filename))
+        except Exception:
+            pass
+    db.session.delete(rpt)
+    db.session.commit()
+    flash("Laporan dihapus.","info")
+    return redirect(url_for("reports_list"))
+
+@app.route("/uploads/<path:filename>")
+@login_required
+def uploaded_file(filename):
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename, as_attachment=False)
+
+# Public info page with contacts
+@app.route("/info")
+def info():
+    contacts = [
+        {"name":"ivakov","phone":"085781440112"},
+        {"name":"fuad","phone":"081293845396"},
+        {"name":"yuga","phone":"082310758955"},
+    ]
+    return render_template("info.html", contacts=contacts)
+
+@app.errorhandler(403)
+def e403(e):
+    return render_template("error.html", code=403, message="Akses ditolak."), 403
+
+@app.errorhandler(404)
+def e404(e):
+    return render_template("error.html", code=404, message="Halaman tidak ditemukan."), 404
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080, debug=True, use_reloader=False)
+
+Aplikasi Pelaporan Elektromedis RSUD Tigaraksa (Flask)
+
+Cara jalan:
+1) python -m venv .venv  (opsional)
+   .venv\Scripts\activate   (Windows)  |  source .venv/bin/activate  (macOS/Linux)
+2) pip install -r requirements.txt
+3) python app.py
+4) Buka http://localhost:5000
+   Login admin: admin / admin123 (ganti segera).
+
+Fitur:
+- Admin & User (SQLite permanen: pelaporan.db)
+- User: kirim laporan + upload gambar
+- Admin: ubah status (Proses/Selesai), tambah user, hapus laporan
+- Tanggal otomatis (hari/bulan/tahun)
+- Info kontak di halaman /info
+- Logo tampil di header dan halaman info (static/logo.png)
